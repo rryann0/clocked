@@ -41,6 +41,8 @@ export interface BallAt {
   D: number;
   /** which anchor's search found it */
   from: number;
+  /** found by itself (no tap in this stretch), so less sure it's the ball */
+  self?: boolean;
 }
 
 export interface LinkOptions {
@@ -355,6 +357,262 @@ export function findSeed(
   return best ? best.a : null;
 }
 
+export interface Tracklet {
+  pts: Array<{ frame: number; X: number; Y: number; D: number; fit: number }>;
+  fit: number;
+}
+
+/**
+ * Every smooth, fast path of ball-sized blobs in a stretch: what a shot looks
+ * like when you don't yet know where the ball is. Clutter (socks, shirts,
+ * lines) rarely moves fast and smoothly for five frames running.
+ */
+export function findFlights(frames: LinkFrame[], lo: number, hi: number, opt: LinkOptions, expectD: (frame: number) => [number, number]): Tracklet[] {
+  const vmax = opt.vmax ?? 70;
+  const stage = frames.map((f, i) =>
+    i >= lo && i < hi
+      ? f.blobs.map((b) => {
+          const s = toStage(f, b);
+          return { ...s, fit: b.fit };
+        })
+      : [],
+  );
+  // blobs that sit in the same spot a frame earlier or later aren't flying
+  const still = stage.map((st, i) =>
+    st.map((A) => {
+      for (const j of [i - 1, i + 1]) {
+        if (j < lo || j >= hi || frames[j].seg !== frames[i].seg) continue;
+        for (const B of stage[j]) {
+          if (Math.hypot(B.X - A.X, B.Y - A.Y) < 0.35 * A.D + 1 && B.D / A.D > 0.7 && B.D / A.D < 1.4) return true;
+        }
+      }
+      return false;
+    }),
+  );
+  const out: Tracklet[] = [];
+  const all: Tracklet[] = [];
+  for (let j = lo; j < hi - 3; j++) {
+    const [dlo, dhi] = expectD(j);
+    for (let a = 0; a < stage[j].length; a++) {
+      const A = stage[j][a];
+      if (A.D < dlo || A.D > dhi || still[j][a]) continue;
+      for (let g = 1; g <= 2; g++) {
+        const jb = j + g;
+        if (jb >= hi || frames[jb].seg !== frames[j].seg) break;
+        const dt0 = frames[jb].t - frames[j].t;
+        if (dt0 <= 0) continue;
+        for (let b = 0; b < stage[jb].length; b++) {
+          const B = stage[jb][b];
+          if (still[jb][b]) continue;
+          const ratio = B.D / A.D;
+          if (ratio < 0.6 || ratio > 1.67) continue;
+          let vx = (B.X - A.X) / dt0;
+          let vy = (B.Y - A.Y) / dt0;
+          const Dm = 0.5 * (A.D + B.D);
+          const mps = (Math.hypot(vx, vy) * opt.ballMetres) / Dm;
+          if (mps < 5 || mps > vmax) continue;
+          // grow it frame by frame, allowing one missed frame at a time
+          const pts = [
+            { frame: j, X: A.X, Y: A.Y, D: A.D, fit: A.fit },
+            { frame: jb, X: B.X, Y: B.Y, D: B.D, fit: B.fit },
+          ];
+          let cur = pts[1];
+          let miss = 0;
+          for (let k = jb + 1; k < hi && miss < 3; k++) {
+            if (frames[k].seg !== frames[j].seg) break;
+            const dt = frames[k].t - frames[cur.frame].t;
+            const px = cur.X + vx * dt;
+            const py = cur.Y + vy * dt;
+            const dm = median(pts.map((p) => p.D));
+            const speed = Math.hypot(vx, vy);
+            // a flying ball keeps going: near where it was heading, at about the same speed
+            const gate = 0.4 * dm + 0.15 * speed * dt + 1.5;
+            let best = -1;
+            let bestR = gate;
+            for (let c = 0; c < stage[k].length; c++) {
+              const C = stage[k][c];
+              const r = Math.hypot(C.X - px, C.Y - py);
+              if (r >= bestR || still[k][c]) continue;
+              const q = C.D / dm;
+              if (q < 0.6 || q > 1.67) continue;
+              best = c;
+              bestR = r;
+            }
+            if (best < 0) {
+              miss++;
+              continue;
+            }
+            const C = stage[k][best];
+            const nvx = (C.X - cur.X) / dt;
+            const nvy = (C.Y - cur.Y) / dt;
+            vx = 0.7 * vx + 0.3 * nvx;
+            vy = 0.7 * vy + 0.3 * nvy;
+            cur = { frame: k, X: C.X, Y: C.Y, D: C.D, fit: C.fit };
+            pts.push(cur);
+            miss = 0;
+          }
+          if (pts.length < 4) continue;
+          // fast all the way, not a jump onto something standing still
+          const p0 = pts[0];
+          const pn = pts[pts.length - 1];
+          const span = frames[pn.frame].t - frames[p0.frame].t;
+          const dist = Math.hypot(pn.X - p0.X, pn.Y - p0.Y);
+          const dmAll = median(pts.map((p) => p.D));
+          if ((dist / span) * (opt.ballMetres / dmAll) < 5) continue;
+          const ux = (pn.X - p0.X) / dist;
+          const uy = (pn.Y - p0.Y) / dist;
+          const stepMean = dist / span;
+          let steady = true;
+          for (let q = 1; q < pts.length && steady; q++) {
+            const dtq = frames[pts[q].frame].t - frames[pts[q - 1].frame].t;
+            const along = (pts[q].X - pts[q - 1].X) * ux + (pts[q].Y - pts[q - 1].Y) * uy;
+            if (along < 0.4 * stepMean * dtq) steady = false;
+          }
+          if (!steady) continue;
+          const fit = pts.reduce((sum, p) => sum + p.fit, 0) / pts.length;
+          all.push({ pts, fit });
+        }
+      }
+    }
+  }
+  // longest and cleanest first; drop ones that reuse another's blobs
+  all.sort((p, q) => q.pts.length + q.fit - (p.pts.length + p.fit));
+  const key = new Map<string, number>();
+  for (const t of all) {
+    const shared = t.pts.filter((p) => key.has(`${p.frame}:${p.X.toFixed(1)}:${p.Y.toFixed(1)}`)).length;
+    if (shared >= 2) continue;
+    for (const p of t.pts) key.set(`${p.frame}:${p.X.toFixed(1)}:${p.Y.toFixed(1)}`, out.length);
+    out.push(t);
+  }
+  return out;
+}
+
+function median(xs: number[]): number {
+  const s = xs.slice().sort((a, b) => a - b);
+  return s[s.length >> 1];
+}
+
+/** Steady-speed line through the first few points of a tracklet (stage px, seconds). */
+function lineOf(frames: LinkFrame[], pts: Tracklet['pts'], fromEnd: boolean) {
+  const use = fromEnd ? pts.slice(-4) : pts.slice(0, 4);
+  const ts = use.map((p) => frames[p.frame].t);
+  const tm = ts.reduce((s, t) => s + t, 0) / ts.length;
+  const xm = use.reduce((s, p) => s + p.X, 0) / use.length;
+  const ym = use.reduce((s, p) => s + p.Y, 0) / use.length;
+  let stt = 0;
+  let stx = 0;
+  let sty = 0;
+  use.forEach((p, i) => {
+    stt += (ts[i] - tm) ** 2;
+    stx += (ts[i] - tm) * (p.X - xm);
+    sty += (ts[i] - tm) * (p.Y - ym);
+  });
+  const vx = stt > 0 ? stx / stt : 0;
+  const vy = stt > 0 ? sty / stt : 0;
+  return { at: (t: number): [number, number] => [xm + vx * (t - tm), ym + vy * (t - tm)], vx, vy };
+}
+
+/**
+ * Put flights the path missed back into it. A flight belongs to the ball when
+ * it starts where the ball just was (or ends where it's next seen): a kick
+ * changes the ball's speed, not its place. The path is then followed on from
+ * the far end of the flight.
+ */
+function spliceFlights(
+  frames: LinkFrame[],
+  out: Array<BallAt | null>,
+  lo: number,
+  hi: number,
+  anchors: number[],
+  opt: LinkOptions,
+  expectD: (frame: number) => [number, number],
+) {
+  const flights = findFlights(frames, lo, hi, opt, expectD);
+  const fps = estimateFps(frames);
+  const back = Math.max(3, Math.round(0.2 * fps));
+  const done = new Set<Tracklet>();
+  // frames a spliced flight covers: later ones can't take them back
+  const locked = new Uint8Array(frames.length);
+  for (let round = 0; round < 6; round++) {
+    let pick: { t: Tracklet; dir: 1 | -1 } | null = null;
+    for (const t of flights) {
+      if (done.has(t)) continue;
+      const first = t.pts[0];
+      const last = t.pts[t.pts.length - 1];
+      const on = t.pts.filter((p) => {
+        const b = out[p.frame];
+        return b && b.seen && Math.hypot(b.X - p.X, b.Y - p.Y) < 0.6 * p.D + 1;
+      }).length;
+      if (on >= 0.6 * t.pts.length) {
+        done.add(t);
+        continue;
+      }
+      if (t.pts.some((p) => locked[p.frame])) continue;
+      const meets = (dir: 1 | -1): boolean => {
+        // a recent sighting before the flight (or just after it) that the flight runs back into;
+        // not only the very last one, since the path may have slipped onto a look-alike left behind
+        const edge = dir > 0 ? first : last;
+        const L = lineOf(frames, t.pts, dir < 0);
+        const t1 = frames[edge.frame].t;
+        const dm = median(t.pts.map((p) => p.D));
+        for (let i = edge.frame - dir, n = 0; n < back && i >= lo && i < hi; i -= dir, n++) {
+          const P = out[i];
+          if (!P || !P.seen) continue;
+          if (dm / P.D < 0.5 || dm / P.D > 2) continue;
+          const t0 = frames[i].t;
+          let best = Infinity;
+          for (let q = 0; q <= 16; q++) {
+            const tt = t0 + ((t1 - t0) * q) / 16;
+            const [x, y] = L.at(tt);
+            best = Math.min(best, Math.hypot(x - P.X, y - P.Y));
+          }
+          if (best > 1.5 * Math.max(P.D, edge.D) + 3) continue;
+          // and the ball isn't still sitting there meanwhile
+          let still = 0;
+          for (const p of t.pts) {
+            const b = out[p.frame];
+            if (b && b.seen && Math.hypot(b.X - P.X, b.Y - P.Y) < 0.4 * P.D + 1 && b.D / P.D > 0.8 && b.D / P.D < 1.25) still++;
+          }
+          if (still < 0.5 * t.pts.length) return true;
+        }
+        return false;
+      };
+      // the path before (or after) the flight is only known when it was followed from a tap on that side
+      const before = anchors.some((a) => a <= first.frame);
+      const after = anchors.some((a) => a >= last.frame);
+      if (anchors.some((a) => a > first.frame && a < last.frame)) continue;
+      const dir: 1 | -1 | 0 = before && meets(1) ? 1 : after && meets(-1) ? -1 : 0;
+      if (!dir) continue;
+      const startF = dir > 0 ? first.frame : last.frame;
+      if (!pick || (dir > 0 ? startF < (pick.dir > 0 ? pick.t.pts[0].frame : Infinity) : !pick)) pick = { t, dir };
+    }
+    if (!pick) break;
+    const { t, dir } = pick;
+    done.add(t);
+    const first = t.pts[0];
+    const last = t.pts[t.pts.length - 1];
+    // the flight itself
+    for (let i = first.frame; i <= last.frame; i++) {
+      out[i] = null;
+      locked[i] = 1;
+    }
+    for (const p of t.pts) {
+      const f = frames[p.frame];
+      const [x, y] = apply(invert(f.H), p.X, p.Y);
+      out[p.frame] = { frame: p.frame, seen: true, x, y, d: p.D / zoomOf(f.H), X: p.X, Y: p.Y, D: p.D, from: dir > 0 ? first.frame : last.frame };
+    }
+    // and on from its far end, replacing whatever was there
+    const end = dir > 0 ? last : first;
+    const L = lineOf(frames, t.pts, dir > 0);
+    const D = median(t.pts.map((p) => p.D));
+    // up to the next tap that way, which has its own path
+    const stopAt = dir > 0 ? Math.min(hi, ...anchors.filter((a) => a > end.frame)) : Math.max(lo - 1, ...anchors.filter((a) => a < end.frame));
+    const onward = follow(frames, { frame: end.frame, X: end.X, Y: end.Y, D, VX: dir * L.vx, VY: dir * L.vy }, dir, stopAt, opt);
+    for (let i = end.frame + dir; dir > 0 ? i < stopAt : i > stopAt; i += dir) if (!locked[i]) out[i] = null;
+    for (const p of onward) if (p && p.frame !== end.frame && !locked[p.frame]) out[p.frame] = p;
+  }
+}
+
 /** The whole clip: anchors (taps, the pick) first, then searches in stretches nobody covered. */
 export function linkClip(
   frames: LinkFrame[],
@@ -373,6 +631,7 @@ export function linkClip(
   const place = (path: Array<BallAt | null>, anchorFrame: number, user: boolean) => {
     for (const p of path) {
       if (!p) continue;
+      if (!user) p.self = true;
       const dd = Math.abs(p.frame - anchorFrame) + (user ? 0 : 0.5);
       if (dd < dist[p.frame]) {
         dist[p.frame] = dd;
@@ -391,7 +650,7 @@ export function linkClip(
     place(back, a.frame, a.user);
     // the anchor frame itself is always seen
     dist[a.frame] = 0;
-    out[a.frame] = { frame: a.frame, seen: true, x: a.x, y: a.y, d: a.d, X, Y, D, from: a.frame };
+    out[a.frame] = { frame: a.frame, seen: true, x: a.x, y: a.y, d: a.d, X, Y, D, from: a.frame, self: !a.user || undefined };
   };
   for (const [, [lo, hi]] of segs) {
     const mine = anchors.filter((a) => a.frame >= lo && a.frame < hi).sort((a, b) => a.frame - b.frame);
@@ -400,6 +659,16 @@ export function linkClip(
       const hi2 = k < mine.length - 1 ? mine[k + 1].frame + 1 : hi;
       run(mine[k], lo2, hi2);
     }
+    if (mine.length)
+      spliceFlights(
+        frames,
+        out,
+        lo,
+        hi,
+        mine.map((a) => a.frame),
+        opt,
+        expectD,
+      );
     // stretches still empty: look for a moving ball there
     for (let guard = 0; guard < 6; guard++) {
       let gapLo = -1;

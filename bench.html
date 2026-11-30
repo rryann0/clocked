@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0b0b0a" />
+    <title>clocked · how close it gets</title>
+    <meta name="description" content="clocked run on real clips, next to speeds worked out by hand." />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0b0a'/%3E%3Ccircle cx='14' cy='32' r='4' fill='%23ff4a1f' opacity='.45'/%3E%3Ccircle cx='27' cy='32' r='5' fill='%23ff4a1f' opacity='.7'/%3E%3Ccircle cx='42' cy='32' r='6' fill='%23ff4a1f'/%3E%3Ccircle cx='54' cy='32' r='4.5' fill='none' stroke='%23f2ede4' stroke-width='2'/%3E%3C/svg%3E" />
+  </head>
+  <body>
+    <header class="top">
+      <a class="brand" href="./" aria-label="clocked, back to the start">
+        <span class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+        <span class="word">clocked</span>
+      </a>
+      <div class="meta"><span class="name">real clips</span><span class="facts" id="facts"></span></div>
+      <div class="units" id="units" role="radiogroup" aria-label="speed units"></div>
+      <button class="btn ghost" id="again" type="button" disabled>check again</button>
+    </header>
+    <main class="bench-page" id="bench">
+      <section>
+        <div class="bench-head">
+          <div>
+            <span class="eyebrow" id="when">checked in this browser</span>
+            <h2>how close it gets</h2>
+            <p>each clip has an answer worked out by hand: a known distance timed frame by frame, or the ball's own size. clocked runs on it here, with a tap on the ball, and has to land inside the range, or call it rough and still hold the answer.</p>
+          </div>
+          <div class="score"><div class="big2" id="score">…</div><span class="eyebrow" id="scoreNote">checking</span></div>
+        </div>
+        <div class="brow headrow" aria-hidden="true">
+          <span class="eyebrow">clip</span><span></span><span class="eyebrow">answer</span><span class="eyebrow">clocked reads</span><span class="eyebrow">result</span>
+        </div>
+        <div id="rows"></div>
+      </section>
+      <aside class="found" id="found"></aside>
+    </main>
+    <script type="module" src="./src/bench.ts"></script>
+  </body>
+</html>

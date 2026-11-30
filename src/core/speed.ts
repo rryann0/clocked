@@ -67,6 +67,8 @@ export interface Flight {
   /** pixels the ball spans here (for the "tiny ball" warning) */
   ballPx: number;
   markAgrees: boolean | null;
+  /** found by itself, not followed from a tap */
+  self: boolean;
 }
 
 export interface SpeedResult {
@@ -77,6 +79,8 @@ export interface SpeedResult {
 }
 
 const W_KINK = 3;
+/** faster than any ball has been hit, thrown or kicked (m/s): a jump in the path, not a shot */
+const V_LIMIT = 75;
 
 /** Least squares a + b·τ (+ c·τ²) around t0. Returns value, slope and the slope's variance factor. */
 export function localFit(ts: number[], ys: number[], t0: number, quad: boolean) {
@@ -177,6 +181,7 @@ interface Pt {
   X: number;
   Y: number;
   D: number;
+  self?: boolean;
 }
 
 /** Split a run of seen points where the velocity jumps: kicks, bounces, catches. */
@@ -284,11 +289,13 @@ export function measureSpeeds(inp: SpeedInput): SpeedResult {
     const b = ball[i];
     if (!b || !b.seen) continue;
     const last = cur[cur.length - 1];
-    if (last && (frames[last.frame].seg !== frames[i].seg || i - last.frame > maxGap)) {
+    // a new stretch, a long gap, or a sudden change of size (the path moved onto something else)
+    const jump = last && (b.D / last.D > 1.6 || last.D / b.D > 1.6);
+    if (last && (frames[last.frame].seg !== frames[i].seg || i - last.frame > maxGap || jump)) {
       runs.push(cur);
       cur = [];
     }
-    cur.push({ frame: i, t: frames[i].t, X: b.X, Y: b.Y, D: b.D });
+    cur.push({ frame: i, t: frames[i].t, X: b.X, Y: b.Y, D: b.D, self: !!b.self });
   }
   if (cur.length) runs.push(cur);
 
@@ -419,14 +426,23 @@ export function measureSpeeds(inp: SpeedInput): SpeedResult {
         n: 0,
         ballPx,
         markAgrees,
+        self: pts.filter((p) => p.self).length > pts.length / 2,
       });
     }
   }
+  // a flight is only a shot when it really flew: fast for a few frames, not one
+  // jump onto something else; no faster than any ball goes; and a number, not noise
+  // (and a speed that's mostly toward or away from the camera needs a long, clean run of sizes)
+  const real = (fl: Flight) =>
+    fl.points.filter((p) => p.v >= 0.5 * fl.top.v).length >= 4 &&
+    fl.top.v <= V_LIMIT &&
+    fl.plusMinus <= fl.top.v &&
+    !(fl.depthShare > 0.5 && fl.seen < 8);
   // which flights are shots: quick enough, long enough, and not dwarfed by the clip's fastest
-  const fastest = Math.max(0, ...flights.map((fl) => fl.top.v));
+  const fastest = Math.max(0, ...flights.filter(real).map((fl) => fl.top.v));
   const shots: Flight[] = [];
   for (const fl of flights) {
-    fl.shot = fl.seen >= 4 && fl.top.v >= Math.max(4.2, 0.2 * fastest);
+    fl.shot = fl.seen >= 4 && real(fl) && fl.top.v >= Math.max(4.2, 0.2 * fastest);
     if (fl.shot) {
       shots.push(fl);
       fl.n = shots.length;
@@ -434,6 +450,17 @@ export function measureSpeeds(inp: SpeedInput): SpeedResult {
     if (fl.shot) judge(fl, inp.marks.some((m) => m.seg === fl.seg));
   }
   return { flights, shots, now };
+}
+
+/**
+ * The shot to show first: the fastest good read; with none, the surest rough
+ * one (followed from a tap before found by itself, then the narrowest ±).
+ */
+export function headlineShot(shots: Flight[]): Flight | null {
+  const good = shots.filter((s) => s.verdict === 'good').sort((a, b) => b.top.v - a.top.v);
+  if (good.length) return good[0];
+  const rough = shots.slice().sort((a, b) => Number(a.self) - Number(b.self) || a.plusMinus / a.top.v - b.plusMinus / b.top.v);
+  return rough[0] ?? null;
 }
 
 /** good read or rough, and the one plain reason that matters most. */
@@ -444,6 +471,7 @@ function judge(fl: Flight, hasMark: boolean) {
   if (fl.depth === 'toward') reasons.push([3, 'the ball comes at the camera, so a flat video only sees part of its speed']);
   if (fl.depth === 'away') reasons.push([3, 'the ball goes away from the camera, so a flat video only sees part of its speed']);
   if (fl.markAgrees === false) reasons.push([2.5, "the ball's size and your marked distance disagree; check the dots"]);
+  if (fl.self) reasons.push([2.2, 'it picked the ball up again by itself after the camera cut or swung away, so it may not be the ball. tap it here to be sure']);
   if (lost > 0.3 * fl.frames) reasons.push([2, `the ball was lost for ${lost} of ${fl.frames} frames`]);
   if (fl.seen < 5) reasons.push([1.5, `only ${fl.seen} frames of flight`]);
   if (fl.ballPx < 5 && !hasMark) reasons.push([1.2, `the ball is only ${fl.ballPx.toFixed(1)} px wide, so its size is hard to read. marking a distance would help`]);

@@ -15,7 +15,8 @@ export interface ClipInfo {
   frames: number;
 }
 
-export type FrameFn = (img: ImageData, t: number, i: number) => void | Promise<void>;
+/** return false to stop early */
+export type FrameFn = (img: ImageData, t: number, i: number) => void | boolean | Promise<void | boolean>;
 
 function readCanvas(w: number, h: number) {
   const c = document.createElement('canvas');
@@ -78,7 +79,7 @@ class DecodedClip extends Clip {
     for await (const wc of sink.canvases()) {
       if (signal?.aborted) break;
       ctx.drawImage(wc.canvas, 0, 0);
-      await fn(ctx.getImageData(0, 0, w, h), wc.timestamp, i++);
+      if ((await fn(ctx.getImageData(0, 0, w, h), wc.timestamp, i++)) === false) break;
       if (i % 4 === 0) await breathe();
     }
   }
@@ -127,7 +128,7 @@ class SteppedClip extends Clip {
       const t = (i + 0.5) / this.info.fps;
       const shown = await seek(v, t);
       ctx.drawImage(v, 0, 0, w, h);
-      await fn(ctx.getImageData(0, 0, w, h), shown ?? i / this.info.fps, i);
+      if ((await fn(ctx.getImageData(0, 0, w, h), shown ?? i / this.info.fps, i)) === false) break;
     }
   }
 

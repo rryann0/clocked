@@ -10,8 +10,9 @@ import { CameraRead, CameraReader, MarkIn, Pick, readSize, scaleAgreement, scanF
 import { Blob as BallBlob, Snap, snapBall } from './core/ball';
 import { apply, zoomOf } from './core/camera';
 import { fmtPlusMinus, fmtSpeed, fmtTime, sportById, SPORTS, Unit, unitOf, UNITS } from './core/sports';
-import type { Flight } from './core/speed';
+import { headlineShot, type Flight } from './core/speed';
 import type { Anchor } from './core/track';
+import { REAL, type BenchClip } from './core/clips';
 import { breathe, Clip } from './media/clip';
 import { download, renderVideo, speedsCsv } from './ui/export';
 import { drawGraph, GraphLayout } from './ui/graph';
@@ -70,6 +71,8 @@ const S = {
   hintWarn: false,
   saving: -1,
   error: '',
+  /** one of the real clips, when that's what's open */
+  real: null as BenchClip | null,
 };
 
 let graphLayout: GraphLayout | null = null;
@@ -164,8 +167,34 @@ async function openFile(file: File) {
     renderAll();
     S.reading = readClip();
   } catch (e) {
+    reset();
     S.phase = 'empty';
-    S.error = `couldn't open that clip: ${(e as Error).message || 'unknown problem'}. mp4, mov and webm files work best.`;
+    S.error = /\.(ogv|ogg|ogm)$/i.test(file.name) || file.type === 'video/ogg'
+      ? "chrome can't play .ogv files (the theora video in them). make it an mp4 first, for example with handbrake or ffmpeg, then drop that here."
+      : `couldn't open that clip: ${(e as Error).message || 'unknown problem'}. mp4, mov and webm files work best.`;
+    renderAll();
+  }
+}
+
+/** One of the real clips: load it, pick its sport, and stop on a frame where the ball is clear. */
+async function openReal(c: BenchClip) {
+  S.error = '';
+  setHint('loading the clip…');
+  try {
+    const res = await fetch(`./${c.file}`);
+    if (!res.ok) throw new Error('missing');
+    const blob = await res.blob();
+    await openFile(new File([blob], c.file.split('/').pop()!, { type: 'video/mp4' }));
+    if (!S.clip) return;
+    S.real = c;
+    S.sport = c.sport;
+    localStorage.setItem('clocked.sport', S.sport);
+    video.currentTime = (c.tap.frame + 0.3) / fps();
+    setHint('the ball is clear on this frame. tap it');
+    renderAll();
+  } catch {
+    S.error = "couldn't load that clip";
+    setHint('');
     renderAll();
   }
 }
@@ -195,6 +224,7 @@ function reset() {
     frame: 0,
     hint: '',
     saving: -1,
+    real: null,
   });
 }
 
@@ -322,7 +352,7 @@ async function measure() {
   await breathe();
   runSolve();
   const shots = S.solved!.speeds.shots;
-  const best = shots.filter((s) => s.verdict === 'good').sort((a, b) => b.top.v - a.top.v)[0] ?? shots.slice().sort((a, b) => b.top.v - a.top.v)[0];
+  const best = headlineShot(shots);
   S.selected = best ? best.n : 0;
   S.phase = 'result';
   S.tool = 'ball';
@@ -474,9 +504,11 @@ function renderBadges() {
   if (S.phase === 'scale' || S.phase === 'measuring') {
     html = `<span class="dot red"></span>${video.paused ? 'paused' : 'playing'} <span class="dim wide">· ${fmtTime(video.currentTime, true)}</span>`;
   } else if (f) {
-    const lost = !f.ok && S.frame > 0 && S.read!.boundaries.some((b) => b.frame === S.frame);
+    const swing = S.read!.boundaries.find((b) => b.to - b.frame > 1 && S.frame >= b.frame && S.frame < b.to);
+    const lost = !swing && !f.ok && S.frame > 0 && S.read!.boundaries.some((b) => b.frame === S.frame);
     const moving = Number.isFinite(f.pan) && f.pan > 0.6;
-    if (lost) html = `<span class="dot amber"></span>new camera shot`;
+    if (swing) html = `<span class="dot amber"></span>camera swinging <span class="dim wide">· too fast to follow</span>`;
+    else if (lost) html = `<span class="dot amber"></span>new camera shot`;
     else if (f.blind) html = `<span class="dot amber"></span>camera <span class="dim">· too plain to follow, taken as still</span>`;
     else if (moving) html = `<span class="dot"></span>camera moving <span class="dim wide">· locked to ${f.inliers} spots</span>`;
     else html = `<span class="dot"></span>camera still`;
@@ -504,6 +536,7 @@ function renderAll() {
   $('fixBtn').hidden = S.phase !== 'result';
   $('fixBtn').setAttribute('aria-pressed', String(S.tool === 'fix'));
   $('graphWrap').hidden = S.phase === 'empty';
+  $('real').hidden = S.phase !== 'empty';
   $('graphTitle').textContent = S.phase === 'result' ? `ball speed through the clip · ${unitOf(S.unit).label}` : 'the clip';
   $('cards').hidden = S.phase === 'empty' || S.phase === 'result';
   $('dropError').hidden = !S.error;
@@ -520,8 +553,23 @@ function renderAll() {
 function renderMeta() {
   const c = S.clip;
   $('meta').innerHTML = c
-    ? `<span class="name">${esc(S.name)}</span><span class="facts">${fmtTime(c.info.duration, false)} · ${Math.round(c.info.fps * 100) / 100} fps · ${c.info.width}×${c.info.height}</span>`
+    ? `<span class="name">${esc(S.real ? S.real.title : S.name)}</span><span class="facts">${fmtTime(c.info.duration, false)} · ${Math.round(c.info.fps * 100) / 100} fps · ${c.info.width}×${c.info.height}${
+        S.real?.credit ? ` · <a href="${S.real.credit.page}" target="_blank" rel="noopener">${esc(S.real.credit.author.split(',')[0].split(' (')[0])}, ${esc(S.real.credit.licence)}</a>` : ''
+      }</span>`
     : '';
+}
+
+/** The row of real clips on the first page, with their credits. */
+function renderReal() {
+  $('realGrid').innerHTML = REAL.map(
+    (c) => `<button class="real-card" type="button" data-real="${c.id}">
+      <span class="thumb" style="background-image:url(./${c.thumb})"><span class="chip2">${esc(c.chip)}</span></span>
+      <b>${esc(c.title)}</b><span class="m">${esc(c.meta)}</span><span class="c">commons · ${esc(c.credit?.licence ?? '')}</span>
+    </button>`,
+  ).join('');
+  $('realCredit').innerHTML = `clips from wikimedia commons, cut short and made mp4: ${REAL.map(
+    (c) => `<a href="${c.credit!.page}" target="_blank" rel="noopener">${esc(c.title.split(',')[0])} by ${esc(c.credit!.author.split(' (')[0])}</a> (${esc(c.credit!.licence)})`,
+  ).join(', ')}.`;
 }
 
 function renderUnits() {
@@ -576,12 +624,26 @@ function renderCards() {
       ? card(ICON.good, 'camera moves', `following ${r.spots} spots in the background, so its pans and zooms don't count as ball speed`)
       : card(ICON.good, 'camera still', 'nothing to take out')
     : card(ICON.wait, 'reading the clip', `following the camera · ${Math.round(S.readFrac * 100)}%`);
-  const cuts = r ? r.boundaries : [];
-  const cutCard = r
-    ? cuts.length
-      ? card(ICON.good, `${cuts.length} camera cut${cuts.length > 1 ? 's' : ''}`, `at ${cuts.slice(0, 3).map((b) => fmtTime(b.t, true)).join(', ')}${cuts.length > 3 ? '…' : ''}, each side measured on its own`)
-      : card(ICON.good, 'no camera cuts', 'one camera shot from start to end')
-    : card(ICON.wait, 'looking for cuts', 'where the picture jumps to another camera');
+  // a one-frame break is a cut; a longer one is the camera swinging too fast to follow
+  const all = r ? r.boundaries : [];
+  const cuts = all.filter((b) => b.to - b.frame <= 1);
+  const swings = all.filter((b) => b.to - b.frame > 1);
+  const when = (bs: typeof all) => `${bs.slice(0, 3).map((b) => fmtTime(b.t, true)).join(', ')}${bs.length > 3 ? '…' : ''}`;
+  const plural = (n: number, w: string) => `${n} ${w}${n > 1 ? 's' : ''}`;
+  let cutCard: string;
+  if (!r) cutCard = card(ICON.wait, 'looking for cuts', 'where the picture jumps to another camera');
+  else if (!all.length) cutCard = card(ICON.good, 'no camera cuts', 'one camera shot from start to end');
+  else if (!swings.length) cutCard = card(ICON.good, plural(cuts.length, 'camera cut'), `at ${when(cuts)}, each side measured on its own`);
+  else {
+    const s0 = swings[0];
+    const long = `${(s0.toT - s0.t + 1 / fps()).toFixed(1)} s`;
+    const title = cuts.length ? `${plural(cuts.length, 'cut')}, ${plural(swings.length, 'swing')}` : swings.length > 1 ? `camera swung ${swings.length} times` : 'camera swung away once';
+    cutCard = card(
+      ICON.good,
+      title,
+      `${swings.length > 1 ? `at ${when(swings)}` : `at ${fmtTime(s0.t, true)} for ${long}`}, too fast to follow, so it's left out and each side is measured on its own`,
+    );
+  }
   el.innerHTML = ball + cam + cutCard;
 }
 
@@ -851,8 +913,13 @@ document.addEventListener('keydown', (e) => {
 });
 
 document.addEventListener('click', async (e) => {
-  const el = (e.target as HTMLElement).closest<HTMLElement>('[data-act],[data-unit],[data-sport],[data-metres],[data-shot]');
+  const el = (e.target as HTMLElement).closest<HTMLElement>('[data-act],[data-unit],[data-sport],[data-metres],[data-shot],[data-real]');
   if (!el) return;
+  if (el.dataset.real) {
+    const c = REAL.find((r) => r.id === el.dataset.real);
+    if (c) openReal(c);
+    return;
+  }
   if (el.dataset.unit) {
     S.unit = el.dataset.unit as Unit;
     localStorage.setItem('clocked.unit', S.unit);
@@ -1040,4 +1107,11 @@ video.addEventListener('timeupdate', () => {
 };
 
 document.fonts?.ready.then(() => scheduleDraw());
+renderReal();
 renderAll();
+// bench.html links here with ?clip=<id> to open one of the real clips
+const wanted = new URLSearchParams(location.search).get('clip');
+if (wanted) {
+  const c = REAL.find((r) => r.id === wanted);
+  if (c) openReal(c);
+}

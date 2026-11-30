@@ -77,10 +77,13 @@ export function drawGraph(canvas: HTMLCanvasElement, g: GraphInput): GraphLayout
   const factor = unitOf(g.unit).factor;
   const flights = g.solved?.speeds.flights ?? [];
   const shots = g.solved?.speeds.shots ?? [];
-  const maxV = Math.max(1, ...flights.map((f) => (f.top.v + (f.shot ? f.plusMinus : 0)) * factor));
+  // scaled to the shots: wobbles that aren't shots (a path jumping while the camera swings) mustn't flatten them
+  const shotMax = Math.max(0, ...flights.filter((f) => f.shot).map((f) => (f.top.v + f.plusMinus) * factor));
+  const maxV = Math.max(1, shotMax || Math.max(...flights.map((f) => f.top.v * factor), 0));
   const step = niceStep(maxV, g.unit);
   const yMax = Math.max(step, Math.ceil(maxV / step) * step);
-  const toY = (v: number) => yBase - ((yBase - yTop - 10) * v * factor) / yMax;
+  // anything faster than the scale is held at the top rather than drawn off the graph
+  const toY = (v: number) => Math.max(yTop - 4, yBase - ((yBase - yTop - 10) * v * factor) / yMax);
   const markers: GraphLayout['markers'] = [];
 
   // grid and speed labels
@@ -154,9 +157,20 @@ export function drawGraph(canvas: HTMLCanvasElement, g: GraphInput): GraphLayout
       ctx.fillText('BALL NOT SEEN', (toX(g.times[best[0]]) + toX(g.times[best[1]])) / 2, yBase - 6);
     }
   }
-  // camera cuts
+  // camera cuts, and swings too fast to follow: one shaded stretch each, not a line per frame
   for (const b of g.read?.boundaries ?? []) {
     const x = toX(b.t);
+    if (b.to - b.frame > 1) {
+      const x2 = toX(g.times[b.to] ?? b.toT);
+      ctx.fillStyle = 'rgba(242,237,228,0.06)';
+      ctx.fillRect(x, yTop - 6, Math.max(2, x2 - x), yBase - yTop + 6);
+      ctx.font = `500 10px ${FONT_MONO}`;
+      ctx.fillStyle = C.muted;
+      ctx.textAlign = x2 - x > 110 ? 'left' : 'right';
+      ctx.textBaseline = 'top';
+      ctx.fillText('CAMERA SWINGING', x2 - x > 110 ? x + 6 : x - 6, yTop - 4);
+      continue;
+    }
     ctx.strokeStyle = 'rgba(242,237,228,0.45)';
     ctx.setLineDash([3, 4]);
     ctx.lineWidth = 1;

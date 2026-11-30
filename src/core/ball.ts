@@ -151,6 +151,67 @@ function holes(mask: Uint8Array, w: number, h: number): Uint8Array {
 }
 
 /**
+ * Marks pixels of `mask` (w×h) inside its convex hull but not in it: the dark
+ * panels of a patterned ball, even where they reach the ball's edge and so
+ * aren't enclosed. A ball is round, so everything inside its outline is ball.
+ */
+export function hullFill(mask: Uint8Array, w: number, h: number): Uint8Array {
+  // the centres of each row's end pixels, then their hull (monotone chain)
+  const pts: Array<[number, number]> = [];
+  for (let y = 0; y < h; y++) {
+    let lo = -1;
+    let hi = -1;
+    for (let x = 0; x < w; x++) {
+      if (!mask[y * w + x]) continue;
+      if (lo < 0) lo = x;
+      hi = x;
+    }
+    if (lo < 0) continue;
+    pts.push([lo + 0.5, y + 0.5], [hi + 0.5, y + 0.5]);
+  }
+  const out = new Uint8Array(w * h);
+  if (pts.length < 3) return out;
+  pts.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cross = (o: [number, number], a: [number, number], b: [number, number]) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lower: Array<[number, number]> = [];
+  for (const p of pts) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+    lower.push(p);
+  }
+  const upper: Array<[number, number]> = [];
+  for (let i = pts.length - 1; i >= 0; i--) {
+    const p = pts[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+    upper.push(p);
+  }
+  const hull = lower.slice(0, -1).concat(upper.slice(0, -1));
+  // each pixel row: where the row's centre line crosses the hull; pixels whose centres are inside
+  for (let y = 0; y < h; y++) {
+    const yc = y + 0.5;
+    let xl = Infinity;
+    let xr = -Infinity;
+    for (let i = 0; i < hull.length; i++) {
+      const a = hull[i];
+      const b = hull[(i + 1) % hull.length];
+      if ((a[1] - yc) * (b[1] - yc) > 0) continue;
+      if (a[1] === b[1]) {
+        xl = Math.min(xl, a[0], b[0]);
+        xr = Math.max(xr, a[0], b[0]);
+        continue;
+      }
+      const x = a[0] + ((yc - a[1]) / (b[1] - a[1])) * (b[0] - a[0]);
+      if (x < xl) xl = x;
+      if (x > xr) xr = x;
+    }
+    if (!(xr >= xl)) continue;
+    for (let x = Math.max(0, Math.ceil(xl - 0.5 - 1e-6)); x < Math.min(w, Math.floor(xr - 0.5 + 1e-6) + 1); x++) {
+      if (!mask[y * w + x]) out[y * w + x] = 1;
+    }
+  }
+  return out;
+}
+
+/**
  * Snap to the ball near a tap. Grows its window until the ball fits, so it
  * works for a 5-pixel ball on tv and a 300-pixel one filmed up close.
  */
@@ -187,11 +248,17 @@ export function snapBall(img: Rgba, tx: number, ty: number): Snap | null {
       addBorder(x1 - 1, y);
     }
     const B: Rgb = [median(br), median(bgc), median(bb)];
-    // the strongest-contrast pixel near the tap, favouring close ones
+    // the tap itself when it stands out from the background (a busy wall can
+    // have darker spots near the ball than the ball is); otherwise the
+    // strongest-contrast pixel near the tap, favouring close ones
     let best = -1;
     let cx = Math.round(tx);
     let cy = Math.round(ty);
-    for (let y = Math.max(y0, Math.round(ty - reach)); y < Math.min(y1, Math.round(ty + reach)); y++) {
+    const at: Rgb[] = [];
+    for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) at.push(lin(d, (Math.min(H - 1, Math.max(0, cy + j)) * W + Math.min(W - 1, Math.max(0, cx + i))) * 4));
+    const tapC: Rgb = [median(at.map((c) => c[0])), median(at.map((c) => c[1])), median(at.map((c) => c[2]))];
+    if (Math.hypot(tapC[0] - B[0], tapC[1] - B[1], tapC[2] - B[2]) >= 0.07) best = Infinity;
+    for (let y = Math.max(y0, Math.round(ty - reach)); best < Infinity && y < Math.min(y1, Math.round(ty + reach)); y++) {
       for (let x = Math.max(x0, Math.round(tx - reach)); x < Math.min(x1, Math.round(tx + reach)); x++) {
         const c = lin(d, (y * W + x) * 4);
         const dist = Math.hypot(c[0] - B[0], c[1] - B[1], c[2] - B[2]);
@@ -292,14 +359,19 @@ export function snapBall(img: Rgba, tx: number, ty: number): Snap | null {
     for (let y = 0; y < h && !touches; y++) touches = !!(mask[y * w] || mask[y * w + w - 1]);
     const atFrameEdge = x0 === 0 || y0 === 0 || x1 === W || y1 === H;
     if (touches && !atFrameEdge && attempt < 4) continue;
-    const hole = holes(mask, w, h);
+    // the dark panels of a patterned ball are ball too: fill the region's outline
+    const hole = hullFill(mask, w, h);
+    const solid = new Uint8Array(w * h);
+    for (let k = 0; k < w * h; k++) solid[k] = mask[k] | hole[k];
     // soft weights: solid inside, partial coverage at the rim (within 2 px of the region)
     const ws = new Float32Array(w * h);
     for (let y = 0; y < h; y++) {
       for (let x = 0; x < w; x++) {
         const k = y * w + x;
-        if (mask[k] || hole[k]) {
-          ws[k] = hole[k] ? 1 : Math.min(1.6, Math.max(0, s[k]));
+        if (solid[k]) {
+          // filled pixels on the outline itself are only partly ball
+          const inner = hole[k] && x > 0 && y > 0 && x < w - 1 && y < h - 1 && solid[k - 1] && solid[k + 1] && solid[k - w] && solid[k + w];
+          ws[k] = inner ? 1 : hole[k] ? Math.min(1, Math.max(0, s[k])) : Math.min(1.6, Math.max(0, s[k]));
           continue;
         }
         let near = false;
@@ -307,7 +379,7 @@ export function snapBall(img: Rgba, tx: number, ty: number): Snap | null {
           for (let i = -2; i <= 2 && !near; i++) {
             const xx = x + i;
             const yy = y + j;
-            if (xx >= 0 && yy >= 0 && xx < w && yy < h && mask[yy * w + xx]) near = true;
+            if (xx >= 0 && yy >= 0 && xx < w && yy < h && solid[yy * w + xx]) near = true;
           }
         }
         if (near && off[k] < Math.max(0.06, 0.45 * contrast)) ws[k] = Math.min(1, Math.max(0, s[k]));
@@ -602,7 +674,16 @@ export function findBlobs(img: Rgba, opt: FindOptions): Blob[] {
         if (label[(y0 + y) * W + x0 + x] === id) mask[y * w + x] = 1;
       }
     }
-    const hole = w >= 8 && h >= 8 ? holes(mask, w, h) : null;
+    // patterned balls: their dark panels count, enclosed or at the edge, as long
+    // as filling the outline doesn't turn some other shape into a ball (a
+    // classic black-and-white ball is about a third dark)
+    let hole = w >= 8 && h >= 8 ? holes(mask, w, h) : null;
+    if (w >= 5 && h >= 5) {
+      const hull = hullFill(mask, w, h);
+      let added = 0;
+      for (let k = 0; k < w * h; k++) added += hull[k];
+      if (added <= 0.6 * n) hole = hull;
+    }
     const ws = new Float32Array(w * h);
     let fitSum = 0;
     let fitN = 0;
@@ -617,7 +698,9 @@ export function findBlobs(img: Rgba, opt: FindOptions): Blob[] {
           fitSum += Math.min(1, v);
           fitN++;
         } else if (hole && hole[k]) {
-          ws[k] = 1;
+          // filled pixels on the outline itself are only partly ball
+          const inner = x > 0 && y > 0 && x < w - 1 && y < h - 1 && (mask[k - 1] || hole[k - 1]) && (mask[k + 1] || hole[k + 1]) && (mask[k - w] || hole[k - w]) && (mask[k + w] || hole[k + w]);
+          ws[k] = inner ? 1 : Math.min(1, Math.max(0, v));
         } else if (v > 0.03) {
           // faint rim and smear tails: only within 2 px of the blob and not someone else's pixel
           const lab = label[(y0 + y) * W + x0 + x];
@@ -636,10 +719,15 @@ export function findBlobs(img: Rgba, opt: FindOptions): Blob[] {
     }
     const m = moments(ws, x0, y0, w, h);
     if (m.area < minArea) continue;
-    const dia = 2 * Math.sqrt(m.area / Math.PI);
+    const areaD = 2 * Math.sqrt(m.area / Math.PI);
+    // a smeared ball is as wide as the ball across the smear; other shapes aren't.
+    // Its covered area should match too, but real cameras often smear brighter
+    // than the ball is (long shutter, frame blending), so across the smear is
+    // the better size for a streak.
+    const smear = m.major > 1.6 * m.minor && m.minor > 0.55 * areaD && m.minor < areaD;
+    const dia = smear ? m.minor : areaD;
     if (dia < opt.dmin || dia > opt.dmax) continue;
-    // a smeared ball is as wide as the ball across the smear; other shapes aren't
-    const across = m.minor / dia;
+    const across = m.minor / areaD;
     if (across < 0.55 || across > 1.6) continue;
     if (m.major > 12 * dia + 4) continue;
     const solid = fitN ? fitSum / fitN : 0;
@@ -650,9 +738,9 @@ export function findBlobs(img: Rgba, opt: FindOptions): Blob[] {
       major: m.major,
       minor: m.minor,
       angle: m.angle,
-      fit: Math.max(0, Math.min(1, solid * (1 - Math.min(1, Math.abs(Math.log(across)))))),
+      fit: Math.max(0, Math.min(1, solid * (1 - Math.min(1, Math.abs(Math.log(smear ? 1 : across)))))),
     });
   }
   out.sort((a, b) => b.fit - a.fit);
-  return out.slice(0, opt.limit ?? 40);
+  return out.slice(0, opt.limit ?? 400);
 }

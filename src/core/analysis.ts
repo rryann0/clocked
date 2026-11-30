@@ -24,11 +24,16 @@ export interface CameraFrame {
   /** how far the background moved since the last frame, full-size pixels */
   pan: number;
   inliers: number;
+  /** the same picture as the frame before (a 25 fps clip saved at 30 repeats every 6th) */
+  repeat: boolean;
 }
 
 export interface Boundary {
   frame: number;
   t: number;
+  /** first frame after it (a cut is one frame; a camera swing can last a while) */
+  to: number;
+  toT: number;
   kind: 'cut' | 'lost';
 }
 
@@ -50,9 +55,13 @@ export function readSize(w: number, h: number): [number, number] {
 export class CameraReader {
   private follower = new CameraFollower();
   private prevFp: Float32Array | null = null;
+  private prevGray: Float32Array | null = null;
+  /** mean change in brightness from the frame before, per frame */
+  private diffs: number[] = [];
   private seg = 0;
   readonly frames: CameraFrame[] = [];
-  readonly boundaries: Boundary[] = [];
+  /** every frame where the picture couldn't be joined to the last one */
+  private breaks: Array<{ frame: number; t: number; kind: Boundary['kind'] }> = [];
   private k: number;
 
   constructor(
@@ -66,6 +75,14 @@ export class CameraReader {
   push(small: Rgba, t: number) {
     const gray = grayAt(small, small.width, small.height);
     const fp = fingerprint(gray);
+    let diff = Infinity;
+    if (this.prevGray && this.prevGray.length === gray.data.length) {
+      let sum = 0;
+      for (let k = 0; k < gray.data.length; k += 3) sum += Math.abs(gray.data[k] - this.prevGray[k]);
+      diff = sum / Math.ceil(gray.data.length / 3);
+    }
+    this.diffs.push(diff);
+    this.prevGray = gray.data;
     const m = this.follower.step(gray);
     const i = this.frames.length;
     let M = upscale(m.sim, this.k);
@@ -81,7 +98,7 @@ export class CameraReader {
     if (i === 0 || boundary) {
       if (boundary) {
         this.seg++;
-        this.boundaries.push({ frame: i, t, kind: boundary });
+        this.breaks.push({ frame: i, t, kind: boundary });
       }
       M = IDENTITY;
       ok = boundary === null;
@@ -98,17 +115,65 @@ export class CameraReader {
       blind: m.blind,
       pan: m.blind ? NaN : m.shift * this.k,
       inliers: m.inliers,
+      repeat: false,
     });
   }
 
+  /**
+   * Breaks close together are one moment: a phone whipped round after a goal
+   * fails to follow for a dozen frames in a row, which is one lost stretch,
+   * not a dozen cuts. A lone break with a new picture is a cut.
+   */
+  private boundaries(): Boundary[] {
+    const n = this.frames.length;
+    const dts = this.frames.slice(1, 60).map((f, i) => f.t - this.frames[i].t).filter((d) => d > 0).sort((a, b) => a - b);
+    const fps = dts.length ? 1 / dts[dts.length >> 1] : 30;
+    const near = Math.max(3, Math.round(0.12 * fps));
+    const out: Boundary[] = [];
+    for (const b of this.breaks) {
+      const last = out[out.length - 1];
+      if (last && b.frame - (last.to - 1) <= near) {
+        last.to = b.frame + 1;
+        last.kind = 'lost';
+        continue;
+      }
+      out.push({ frame: b.frame, t: b.t, to: b.frame + 1, toT: b.t, kind: b.kind });
+    }
+    for (const b of out) {
+      b.to = Math.min(n, b.to);
+      b.toT = this.frames[b.to - 1]?.t ?? b.t;
+    }
+    return out;
+  }
+
+  /**
+   * Repeated frames: ones that barely differ from the frame before while the
+   * frames around them change a lot. A still scene changes little everywhere,
+   * so it doesn't count.
+   */
+  private markRepeats() {
+    const d = this.diffs;
+    const marks: number[] = [];
+    for (let i = 1; i < d.length; i++) {
+      const around = [];
+      for (let j = Math.max(1, i - 3); j <= Math.min(d.length - 1, i + 3); j++) if (j !== i) around.push(d[j]);
+      around.sort((a, b) => a - b);
+      const med = around[around.length >> 1];
+      if (med > 0.3 && d[i] < 0.15 * med) marks.push(i);
+    }
+    if (marks.length < 3) return;
+    for (const i of marks) if (!this.breaks.some((b) => b.frame === i)) this.frames[i].repeat = true;
+  }
+
   finish(): CameraRead {
+    this.markRepeats();
     const pans = this.frames.map((f) => f.pan).filter((p) => !Number.isNaN(p));
     const movingFrames = pans.filter((p) => p > 1).length;
     const zooms = this.frames.filter((f) => Math.abs(zoomOf(f.M) - 1) > 0.004).length;
     const spots = this.frames.map((f) => f.inliers).filter((n) => n > 0).sort((a, b) => a - b);
     return {
       frames: this.frames,
-      boundaries: this.boundaries,
+      boundaries: this.boundaries(),
       moving: movingFrames + zooms >= Math.max(5, 0.03 * this.frames.length),
       spots: spots.length ? spots[spots.length >> 1] : 0,
     };
@@ -162,7 +227,9 @@ export function solve(opts: {
   height: number;
 }): Solved {
   const { read, blobs, pick } = opts;
-  const frames: LinkFrame[] = read.frames.map((f, i) => ({ t: f.t, seg: f.seg, H: f.H, blobs: blobs[i] ?? [] }));
+  const times = captureTimes(read);
+  // a repeated frame shows nothing new: the ball isn't looked for there
+  const frames: LinkFrame[] = read.frames.map((f, i) => ({ t: times[i], seg: f.seg, H: f.H, blobs: f.repeat ? [] : (blobs[i] ?? []) }));
   const anchors: Anchor[] = [{ frame: pick.frame, x: pick.x, y: pick.y, d: pick.d, user: true }, ...opts.taps];
   const ball = linkClip(
     frames,
@@ -180,7 +247,7 @@ export function solve(opts: {
     }
   }
   const speeds = measureSpeeds({
-    frames: read.frames.map((f) => ({ t: f.t, seg: f.seg, pan: f.ok ? f.pan : NaN })),
+    frames: read.frames.map((f, i) => ({ t: times[i], seg: f.seg, pan: f.ok ? f.pan : NaN })),
     ball,
     ballMetres: opts.ballMetres,
     width: opts.width,
@@ -188,6 +255,34 @@ export function solve(opts: {
     marks,
   });
   return { ball, speeds };
+}
+
+/**
+ * When each frame was really taken. A clip that repeats frames regularly (25
+ * fps saved at 30 repeats every 6th) shows the rest a little late or early;
+ * the new frames were taken evenly, so they're spread evenly over the clip.
+ * A repeated frame sits halfway between its neighbours (nothing is measured there).
+ */
+export function captureTimes(read: CameraRead): number[] {
+  const f = read.frames;
+  const t = f.map((x) => x.t);
+  const reps = f.filter((x) => x.repeat).length;
+  if (reps < Math.max(3, 0.05 * f.length)) return t;
+  const fresh = f.map((x, i) => (x.repeat ? -1 : i)).filter((i) => i >= 0);
+  if (fresh.length < 2) return t;
+  const t0 = t[fresh[0]];
+  const step = (t[fresh[fresh.length - 1]] - t0) / (fresh.length - 1);
+  const out = t.slice();
+  fresh.forEach((i, k) => (out[i] = t0 + k * step));
+  for (let i = 0; i < f.length; i++) {
+    if (!f[i].repeat) continue;
+    const prev = out[i - 1] ?? out[i];
+    let j = i + 1;
+    while (j < f.length && f[j].repeat) j++;
+    const next = j < f.length ? out[j] : prev + step;
+    out[i] = prev + (next - prev) / (j - i + 1);
+  }
+  return out;
 }
 
 /** How far apart the ball's size and a marked distance put the scale (0.02 = 2%). */
