@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0b0b0a" />
+    <title>clocked · how fast did the ball go</title>
+    <meta name="description" content="drop in any sports clip and see how fast the ball went: its path drawn on the video, a speed graph, and a top speed for each shot." />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0b0a'/%3E%3Ccircle cx='14' cy='32' r='4' fill='%23ff4a1f' opacity='.45'/%3E%3Ccircle cx='27' cy='32' r='5' fill='%23ff4a1f' opacity='.7'/%3E%3Ccircle cx='42' cy='32' r='6' fill='%23ff4a1f'/%3E%3Ccircle cx='54' cy='32' r='4.5' fill='none' stroke='%23f2ede4' stroke-width='2'/%3E%3C/svg%3E" />
+  </head>
+  <body>
+    <header class="top">
+      <a class="brand" href="./" aria-label="clocked, start over">
+        <span class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+        <span class="word">clocked</span>
+      </a>
+      <div class="meta" id="meta"></div>
+      <div class="units" id="units" role="radiogroup" aria-label="speed units"></div>
+      <button class="btn ghost" id="newClip" type="button" hidden>new clip</button>
+    </header>
+
+    <main id="app" class="phase-empty">
+      <section class="left">
+        <div class="stage" id="stage">
+          <video id="video" playsinline muted preload="auto"></video>
+          <canvas id="overlay" aria-hidden="true"></canvas>
+          <div class="badge tl" id="badgeCam" hidden></div>
+          <div class="badge tr" id="badgeFrame" hidden></div>
+          <div class="controls" id="controls" hidden>
+            <button type="button" data-act="prev" aria-label="one frame back" title="one frame back (←)">
+              <svg viewBox="0 0 20 20"><path d="M9 5 3.5 10 9 15zM16 5l-5.5 5 5.5 5z" /></svg>
+            </button>
+            <button type="button" data-act="play" aria-label="play" title="play (space)" id="playBtn">
+              <svg viewBox="0 0 20 20" class="i-play"><path d="M6 4.5 15.5 10 6 15.5z" /></svg>
+              <svg viewBox="0 0 20 20" class="i-pause"><path d="M5.5 4.5h3v11h-3zM11.5 4.5h3v11h-3z" /></svg>
+            </button>
+            <button type="button" data-act="next" aria-label="one frame on" title="one frame on (→)">
+              <svg viewBox="0 0 20 20"><path d="M11 5l5.5 5-5.5 5zM4 5l5.5 5L4 15z" /></svg>
+            </button>
+            <button type="button" data-act="rate" class="rate" id="rateBtn" title="playback speed">1×<span class="wide"> speed</span></button>
+            <button type="button" data-act="fix" class="fix" id="fixBtn" hidden title="the path is wrong here: tap the ball to put it back">fix<span class="wide"> the ball</span></button>
+          </div>
+          <div class="hint" id="hint" hidden></div>
+          <div class="drop" id="drop">
+            <div class="drop-inner">
+              <div class="drop-dots" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+              <h1>drop a clip here</h1>
+              <p>any sport, any video: a phone clip, a tv replay, a download. it stays on this computer; nothing is uploaded.</p>
+              <div class="drop-btns">
+                <button class="btn primary" type="button" data-act="choose">choose a clip</button>
+                <button class="btn ghost" type="button" data-act="sample">try a drawn test clip</button>
+              </div>
+              <p class="drop-error" id="dropError" hidden></p>
+            </div>
+          </div>
+        </div>
+        <div class="graph-wrap" id="graphWrap" hidden>
+          <div class="graph-head">
+            <span class="eyebrow" id="graphTitle">the clip</span>
+            <span class="graph-help">drag along it to move through the clip <span class="keys">· ← → one frame</span></span>
+          </div>
+          <canvas id="graph" tabindex="0" aria-label="speed graph and timeline"></canvas>
+        </div>
+        <div class="cards" id="cards" hidden></div>
+      </section>
+      <aside class="side" id="side">
+        <div class="summary" id="summary"></div>
+        <div class="shots" id="shots"></div>
+        <div class="actions" id="actions"></div>
+      </aside>
+    </main>
+    <input type="file" id="file" accept="video/*,.mkv,.mov,.mp4,.webm,.m4v" hidden />
+    <script type="module" src="./src/main.ts"></script>
+  </body>
+</html>

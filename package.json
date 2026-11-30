@@ -1,0 +1,33 @@
+{
+  "name": "clocked",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "drop in any sports clip and see how fast the ball went",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "clips": "tsx scripts/make-clips.ts",
+    "e2e": "playwright test",
+    "check": "npm run test && npm run build && npm run e2e"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.1",
+    "@types/node": "^26.6.11",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vite": "^6.4.6",
+    "vitest": "^4.1.12"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "^5.3.0",
+    "@fontsource/barlow-condensed": "^5.3.0",
+    "@fontsource/jetbrains-mono": "^5.3.0",
+    "mediabunny": "^1.66.5"
+  },
+  "engines": {
+    "node": ">=22.12"
+  }
+}

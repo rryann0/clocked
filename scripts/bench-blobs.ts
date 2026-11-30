@@ -1,0 +1,13 @@
+import { findBlobs, snapBall } from '../src/core/ball';
+import { DEFAULTS, renderFrame, ballImage } from '../test/synth';
+const o = { ...DEFAULTS };
+const data = renderFrame(110, o);
+const tr0 = ballImage(10 / o.fps, o);
+const snap = snapBall({ width: o.width, height: o.height, data: renderFrame(10, o) }, tr0.x, tr0.y)!;
+let pass = 0;
+const img = { width: o.width, height: o.height, data };
+for (let k = 0; k < 3; k++) findBlobs(img, { look: snap.look, dmin: 4, dmax: 25 });
+const t0 = performance.now();
+for (let k = 0; k < 20; k++) findBlobs(img, { look: snap.look, dmin: 4, dmax: 25 });
+console.log('ms per frame', ((performance.now() - t0) / 20).toFixed(1));
+console.log((globalThis as any).__t);
