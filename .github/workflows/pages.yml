@@ -20,6 +20,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - run: sudo apt-get update -q && sudo apt-get install -yq ffmpeg  # the tests decode the clips with ffmpeg
       - run: npm ci
       - run: npm test
       - run: npm run build
